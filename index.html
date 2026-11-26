@@ -658,19 +658,6 @@
       window.open(mod.livroUrl, "_blank");
     };
 
-    window.abrirProvaAluno = (matId) => {
-      const mat = findMateria(matId);
-      if (!mat || !mat.provaUrl) {
-        alert("Nenhuma prova cadastrada para esta matéria ainda.");
-        return;
-      }
-      if (ehAdmin() || isMateriaCompleted(mat)) {
-        window.open(mat.provaUrl, "_blank");
-      } else {
-        alert(`🔒 Prova bloqueada!\n\nVocê precisa assistir a 100% das aulas de ${mat.title} para liberar a prova.`);
-      }
-    };
-
     async function saveCourseData() {
       try {
         await setDoc(doc(db, "cursos", "geral_v3"), { modules: courseData, estruturaVersao: ESTRUTURA_VERSAO });
@@ -890,30 +877,6 @@
       $("btnDeleteLivro").addEventListener("click", () => handleDeleteLivro(modId));
     };
 
-    window.showProvaModal = (matId) => {
-      if (!ehSuperAdmin()) return;
-      const mat = findMateria(matId);
-      openModal(`
-        <h2>Editar Prova da Matéria</h2>
-        <p class="modal-subtitle">${mat ? mat.title : ''}</p>
-        <form id="formProva">
-          <div class="form-group">
-            <label>Link do Formulário da Prova (Google Forms)</label>
-            <input type="url" id="pLink" value="${mat?.provaUrl || ''}" placeholder="https://forms.gle/..." required>
-          </div>
-          <div style="display:flex; flex-direction:column; gap:8px; margin-top:10px;">
-            <button class="btn btn-primary" type="submit">💾 Salvar Prova</button>
-            <div style="display:flex; gap:10px;">
-              <button class="btn btn-danger" type="button" id="btnDeleteProva" style="flex:1;">🗑 Remover Prova</button>
-              <button class="btn btn-secondary" type="button" onclick="closeModal()" style="flex:1;">Cancelar</button>
-            </div>
-          </div>
-        </form>
-      `);
-      $("formProva").addEventListener("submit", (e) => handleSaveProva(e, matId));
-      $("btnDeleteProva").addEventListener("click", () => handleDeleteProva(matId));
-    };
-
     function resolveEmail(input) {
       let trimmed = input.trim().toLowerCase();
       if (trimmed.includes('@')) {
@@ -1064,23 +1027,6 @@
       if (mod) {
         mod.livroUrl = null;
       }
-      await saveCourseData();
-      closeModal();
-    }
-
-    async function handleSaveProva(e, matId) {
-      e.preventDefault();
-      const val = $("pLink").value.trim();
-      const mat = findMateria(matId);
-      if (mat) mat.provaUrl = val || null;
-      await saveCourseData();
-      closeModal();
-    }
-
-    async function handleDeleteProva(matId) {
-      if (!confirm("Remover o link da prova desta matéria?")) return;
-      const mat = findMateria(matId);
-      if (mat) mat.provaUrl = null;
       await saveCourseData();
       closeModal();
     }
@@ -2704,18 +2650,16 @@ Resposta: B</pre>
 
           let provaBtnHtml;
           if (isAdmin) {
-            provaBtnHtml = `<span style="display:flex; align-items:center; gap:6px;"><button class="edit-btn" style="white-space:nowrap;" onclick="showProvaModal('${mat.id}')">⚙️ Link da prova${mat.provaUrl ? ' ✓' : ''}</button>${ehSuperAdmin() ? `<button class="edit-btn" style="white-space:nowrap;" onclick="showQuestoesModal('${mat.id}')">⚙️ Questões${provaOnlineAtiva(mat) ? ' ✓' : ''}</button>` : ''}</span>`;
+            provaBtnHtml = `<span style="display:flex; align-items:center; gap:6px;">${ehSuperAdmin() ? `<button class="edit-btn" style="white-space:nowrap;" onclick="showQuestoesModal('${mat.id}')">⚙️ Questões${provaOnlineAtiva(mat) ? ' ✓' : ''}</button>` : ''}</span>`;
           } else {
             const notaMat = notaFinalMateria(mat.id, notasAluno, provasEstado);
             const notaHtml = typeof notaMat === "number" ? `<span class="materia-count" style="font-weight:700; color:var(--text-main);">Nota: ${fmtNota(notaMat)}</span>` : "";
             if (provaOnlineAtiva(mat)) {
               provaBtnHtml = provaOnlineHtml(mat, notaHtml);
-            } else if (!mat.provaUrl && typeof notaMat === "number") {
+            } else if (typeof notaMat === "number") {
               provaBtnHtml = `<span style="display:flex; align-items:center; gap:8px;">${notaHtml}</span>`;
             } else {
-              const liberada = Boolean(mat.provaUrl) && (ehAdmin() || isMateriaCompleted(mat));
-              const textoProva = mat.provaUrl ? (liberada ? '📝 Fazer Prova' : '🔒 Prova') : '📝 Prova';
-              provaBtnHtml = `<span style="display:flex; align-items:center; gap:8px;">${notaHtml}<button class="action-btn ${liberada ? 'available' : ''}" style="white-space:nowrap;" onclick="abrirProvaAluno('${mat.id}')">${textoProva}</button></span>`;
+              provaBtnHtml = "";
             }
           }
 
