@@ -1220,7 +1220,7 @@
           const sum = lessons.reduce((a, l) => a + (aulas[l.id] || 0), 0);
           const email = data.email || acesso?.email || "";
           const dados = dadosDoAluno(email, acesso);
-          const provasData = data.provas || {};
+          const provasData = aplicarCorrecoes(data.provas || {}, acesso?.correcoes);
           const notasFinais = {};
           todasMaterias().forEach(({ mat }) => {
             const n = notaFinalMateria(mat.id, acesso?.notas, provasData);
@@ -1229,7 +1229,7 @@
           const valoresNotas = Object.values(notasFinais);
           return {
             provas: provasData,
-            provasParciais: Object.values(provasData).filter(e => (e?.prova ? 1 : 0) + (e?.caderno ? 1 : 0) === 1).length,
+            provasParciais: Object.values(provasData).filter(e => (e?.prova ? 1 : 0) + (e?.caderno ? 1 : 0) === 1 || temPendente(e)).length,
             notasFinais,
             notas: acesso?.notas || {},
             qtdNotas: valoresNotas.length,
@@ -1696,6 +1696,7 @@
     function calcNotaOnline(est) {
       const p = est?.prova, c = est?.caderno;
       if (!p || !c) return null;
+      if (p.pendentes || c.pendentes) return null; // há questão discursiva aguardando correção
       const fp = p.total ? p.acertos / p.total : 0;
       const fc = c.total ? c.acertos / c.total : 0;
       const prova = r2(fp * (p.noPrazo ? 7 : 6));
@@ -1703,6 +1704,77 @@
       const presenca = (p.noPrazo && c.noPrazo) ? 1.5 : 1;
       return { prova, caderno, presenca, nota: r2(prova + caderno + presenca) };
     }
+
+    // Questões discursivas (subjetivas): o aluno escreve a resposta e o administrador geral corrige.
+    // A correção fica em acessos/{uid}.correcoes[idMateria][prova|caderno][idQuestao] = 0 a 1 (fração da questão).
+    // Aqui juntamos a correção ao registro enviado: acertos = objetivas certas + soma das discursivas corrigidas.
+    const ehDiscursiva = (q) => q && q.t === "d";
+    function aplicarCorrecoes(provas, correcoes) {
+      Object.entries(provas || {}).forEach(([matId, est]) => {
+        ["prova", "caderno"].forEach(tipo => {
+          const reg = est?.[tipo];
+          if (!reg || !(reg.itens || []).some(ehDiscursiva)) return;
+          const corr = correcoes?.[matId]?.[tipo] || {};
+          let soma = 0, pend = 0;
+          reg.itens.forEach(it => {
+            if (!ehDiscursiva(it)) return;
+            const v = typeof corr[it.id] === "number" ? corr[it.id] : it.a; // correção manual tem prioridade
+            if (typeof v === "number") soma += v; else pend++;
+          });
+          reg.acertos = r2((reg.acertosObj || 0) + soma);
+          reg.pendentes = pend;
+        });
+      });
+      return provas;
+    }
+    // Correção automática das discursivas por palavras-chave. As palavras-chave nunca ficam em texto aberto
+    // no curso (que os alunos conseguem ler): guardamos só o código (hash) de cada uma. O texto legível
+    // (resposta esperada e palavras-chave) fica em gabaritos/{idMateria}, que só o administrador geral lê.
+    function normPalavras(t) {
+      return String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean)
+        .map(w => (w.length > 3 && w.endsWith("s")) ? w.slice(0, -1) : w); // plural simples: "reis" = "rei"
+    }
+    // "Saul / Saulo, primeiro rei; ungido" -> [["saul","saulo"], ["primeiro rei"], ["ungido"]]
+    function parseChaves(txt) {
+      return String(txt || "").split(/[,;\n]+/)
+        .map(g => g.split("/").map(f => normPalavras(f).join(" ")).filter(Boolean))
+        .filter(g => g.length);
+    }
+    async function hashChave(matId, tipo, qid, frase) {
+      const dados = new TextEncoder().encode(`sws|kw|${matId}|${tipo}|${qid}|${frase}`);
+      const dig = await crypto.subtle.digest("SHA-256", dados);
+      return [...new Uint8Array(dig)].map(b => b.toString(16).padStart(2, "0")).join("");
+    }
+    // Retorna { a: 0 a 1, k: chaves encontradas, kt: total de chaves } ou null quando a questão não tem palavras-chave.
+    async function corrigirDiscursiva(matId, tipo, q, texto) {
+      if (!q.kh?.length) return null;
+      const w = normPalavras(texto);
+      const N = Math.min(q.kn || 4, 8);
+      const frases = new Set();
+      for (let i = 0; i < w.length; i++) for (let n = 1; n <= N && i + n <= w.length; n++) frases.add(w.slice(i, i + n).join(" "));
+      const hashes = new Set(await Promise.all([...frases].map(f => hashChave(matId, tipo, q.id, f))));
+      const k = q.kh.filter(g => (g.h || []).some(h => hashes.has(h))).length;
+      const min = Math.max(1, Math.min(q.km || q.kh.length, q.kh.length));
+      return { a: r2(Math.min(1, k / min)), k, kt: q.kh.length };
+    }
+    const gabCache = {};
+    async function lerGabarito(matId, forcar) {
+      if (!forcar && gabCache[matId] !== undefined) return gabCache[matId];
+      try {
+        const snap = await getDoc(doc(db, "gabaritos", matId));
+        gabCache[matId] = snap.exists() ? snap.data() : {};
+      } catch (err) {
+        console.error("Erro ao ler o gabarito (confira as regras do Firestore para 'gabaritos'):", err);
+        gabCache[matId] = null;
+      }
+      return gabCache[matId];
+    }
+
+    const temPendente = (est) => Boolean(est?.prova?.pendentes || est?.caderno?.pendentes);
+    const textoAcertos = (reg) => reg.pendentes
+      ? `${fmtNota(reg.acertosObj || 0)}/${reg.total} (⏳ ${reg.pendentes} discursiva(s) a corrigir)`
+      : `${fmtNota(reg.acertos)}/${reg.total}`;
 
     // Nota final da matéria: a da prova online, se existir; senão a lançada à mão / importada.
     function notaFinalMateria(matId, notasManuais, provas) {
@@ -1750,6 +1822,7 @@
           ? `<span class="materia-count">⏳ ${dias} dia(s) para entregar</span>`
           : `<span class="materia-count" style="color:var(--danger); font-weight:600;">⚠ Prazo vencido</span>`;
       }
+      if (est.prova && est.caderno && temPendente(est)) prazoHtml = `<span class="materia-count">⏳ Aguardando correção</span>`;
       return `<span style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end;">${notaHtml}${prazoHtml}${botao("prova", "📝 Fazer Prova", "Prova enviada", "Prova")}${botao("caderno", "📓 Fazer Caderno", "Caderno enviado", "Caderno")}</span>`;
     }
 
@@ -1761,9 +1834,16 @@
       const titulo = tipo === "prova" ? "Prova" : "Caderno de atividades";
       const enviado = tipo === "prova" ? "Prova enviada" : "Caderno enviado";
       const calc = calcNotaOnline(est);
-      let corpo = `<p style="font-size:15px; margin:8px 0;">Você acertou <strong>${reg.acertos}</strong> de <strong>${reg.total}</strong> questões.</p>`;
       const maxEtapa = tipo === "prova" ? (reg.noPrazo ? 7 : 6) : (reg.noPrazo ? 1.5 : 1);
-      corpo += `<p style="margin:4px 0;">Pontos desta etapa: <strong>${fmtNota(r2(reg.total ? reg.acertos / reg.total * maxEtapa : 0))}</strong> de ${fmtNota(maxEtapa)}.</p>`;
+      let corpo;
+      if (reg.pendentes) {
+        const nObj = (reg.itens || []).filter(it => !ehDiscursiva(it)).length;
+        corpo = (nObj ? `<p style="font-size:15px; margin:8px 0;">Questões objetivas: você acertou <strong>${fmtNota(reg.acertosObj || 0)}</strong> de <strong>${nObj}</strong>.</p>` : "")
+          + `<p style="margin:4px 0;">⏳ ${reg.pendentes} questão(ões) discursiva(s) aguardando correção da coordenação. Os pontos desta etapa aparecem depois da correção.</p>`;
+      } else {
+        corpo = `<p style="font-size:15px; margin:8px 0;">Você fez <strong>${fmtNota(reg.acertos)}</strong> de <strong>${reg.total}</strong> pontos em questões.</p>`;
+        corpo += `<p style="margin:4px 0;">Pontos desta etapa: <strong>${fmtNota(r2(reg.total ? reg.acertos / reg.total * maxEtapa : 0))}</strong> de ${fmtNota(maxEtapa)}.</p>`;
+      }
       if (!reg.noPrazo) corpo += `<p class="modal-subtitle">Enviado depois do prazo de ${PRAZO_DIAS} dias.</p>`;
       if (calc) {
         corpo += `<div style="margin-top:12px; padding:12px; border:1px solid var(--border-color); border-radius:10px; font-size:13px; line-height:1.8;">
@@ -1773,7 +1853,9 @@
           <span style="font-size:16px;">Nota final: <strong>${fmtNota(calc.nota)}</strong></span>
         </div>`;
       } else {
-        corpo += `<p class="modal-subtitle" style="margin-top:10px;">Sua nota final aparece assim que você enviar também ${tipo === "prova" ? "o caderno de atividades" : "a prova"}.</p>`;
+        corpo += (est.prova && est.caderno)
+          ? `<p class="modal-subtitle" style="margin-top:10px;">Sua nota final aparece depois da correção das questões discursivas.</p>`
+          : `<p class="modal-subtitle" style="margin-top:10px;">Sua nota final aparece assim que você enviar também ${tipo === "prova" ? "o caderno de atividades" : "a prova"}.</p>`;
       }
       openModal(`<h2>${novo ? "✓ " + enviado : titulo}</h2><p class="modal-subtitle">${esc(mat.title)}</p>${corpo}<div style="margin-top:14px;"><button class="btn btn-primary" onclick="closeModal()">Fechar</button></div>`);
     }
@@ -1807,8 +1889,8 @@
 
       const blocos = questoes.map((q, i) => `
         <div style="border:1px solid var(--border-color); border-radius:10px; padding:12px; margin-bottom:12px;">
-          <p style="margin:0 0 8px; font-weight:600;">${i + 1}. ${esc(q.q)}</p>
-          ${q.o.map((txt, k) => `<label style="display:flex; align-items:flex-start; gap:8px; margin:6px 0; font-size:13px; cursor:pointer;"><input type="radio" name="resp_${esc(q.id)}" value="${k}" style="margin-top:3px;"><span><strong>${String.fromCharCode(65 + k)})</strong> ${esc(txt)}</span></label>`).join("")}
+          <p style="margin:0 0 8px; font-weight:600; white-space:pre-wrap;">${i + 1}. ${esc(q.q)}</p>
+          ${ehDiscursiva(q) ? `<textarea name="resp_${esc(q.id)}" rows="5" style="${ESTILO_CAMPO} resize:vertical;" placeholder="Escreva a sua resposta..."></textarea>` : q.o.map((txt, k) => `<label style="display:flex; align-items:flex-start; gap:8px; margin:6px 0; font-size:13px; cursor:pointer;"><input type="radio" name="resp_${esc(q.id)}" value="${k}" style="margin-top:3px;"><span><strong>${String.fromCharCode(65 + k)})</strong> ${esc(txt)}</span></label>`).join("")}
         </div>`).join("");
       openModal(`
         <h2>${titulo} — ${esc(mat.title)}</h2>
@@ -1826,6 +1908,12 @@
         e.preventDefault();
         const respostas = {};
         for (const q of questoes) {
+          if (ehDiscursiva(q)) {
+            const txt = (document.querySelector(`textarea[name="resp_${q.id}"]`)?.value || "").trim();
+            if (!txt) { alert("Responda todas as questões antes de enviar."); return; }
+            respostas[q.id] = txt.slice(0, 20000);
+            continue;
+          }
           const sel = document.querySelector(`input[name="resp_${q.id}"]:checked`);
           if (!sel) { alert("Responda todas as questões antes de enviar."); return; }
           respostas[q.id] = Number(sel.value);
@@ -1837,6 +1925,7 @@
         let acertos = 0;
         try {
           for (const q of questoes) {
+            if (ehDiscursiva(q)) continue; // corrigida depois pela coordenação
             if (await hashResposta(matId, tipo, q.id, respostas[q.id]) === q.h) acertos++;
           }
         } catch (err) {
@@ -1847,8 +1936,22 @@
         }
         const agora = Date.now();
         // Guardamos a prova como o aluno a viu, para a conferência continuar correta mesmo se as questões forem alteradas depois.
-        const itens = questoes.map(q => ({ id: q.id, q: q.q, o: q.o, h: q.h, m: respostas[q.id] }));
-        const registro = { itens, acertos, total: questoes.length, enviadoEm: agora, noPrazo: agora <= fim };
+        const itens = [];
+        let somaAuto = 0, pendentes = 0;
+        try {
+          for (const q of questoes) {
+            if (!ehDiscursiva(q)) { itens.push({ id: q.id, q: q.q, o: q.o, h: q.h, m: respostas[q.id] }); continue; }
+            const auto = await corrigirDiscursiva(matId, tipo, q, respostas[q.id]);
+            if (auto) somaAuto += auto.a; else pendentes++;
+            itens.push({ id: q.id, t: "d", q: q.q, m: respostas[q.id], ...(auto || {}) });
+          }
+        } catch (err) {
+          console.error("Erro ao corrigir:", err);
+          alert("Não foi possível corrigir agora. Use o site em https e tente novamente.");
+          btn.disabled = false; btn.textContent = "Enviar";
+          return;
+        }
+        const registro = { itens, acertos: r2(acertos + somaAuto), acertosObj: acertos, pendentes, total: questoes.length, enviadoEm: agora, noPrazo: agora <= fim };
         try {
           await setDoc(progressRef(), { email: currentUser, provas: { [matId]: { liberadoEm: lib, [tipo]: registro } } }, { merge: true });
         } catch (err) {
@@ -1892,6 +1995,7 @@
               const n = a.notas?.[matId]?.nota;
               const campo = on
                 ? `<strong>${fmtNota(on.nota)}</strong> <span style="font-size:11px; color:var(--text-muted);">prova online</span>`
+                : temPendente(a.provas?.[matId]) ? `<span style="font-size:12px; color:var(--text-muted);">⏳ prova online aguardando correção</span>`
                 : `<input type="text" inputmode="decimal" id="lote_${esc(a.uid)}" value="${typeof n === "number" ? esc(String(n).replace(".", ",")) : ""}" placeholder="0 a 10" style="${ESTILO_CAMPO} width:100px; padding:8px; text-align:center;">`;
               return `<tr><td><strong>${esc(a.nome)}</strong>${a.email && a.nome !== a.email ? `<br><span style="color:var(--text-muted);">${esc(a.email)}</span>` : ""}</td><td>${campo}</td></tr>`;
             }).join("")}</tbody>
@@ -1945,7 +2049,7 @@
           const nota = notaFinalMateria(mat.id, notasAluno, provasEstado);
           if (typeof nota === "number") notas.push(nota);
           const etapa = (reg) => reg
-            ? `${reg.acertos}/${reg.total}${reg.noPrazo ? "" : " <span title='fora do prazo' style='color:var(--danger);'>⚠</span>"}<div style="font-size:11px; color:var(--text-muted);">${esc(quandoTexto(reg.enviadoEm))}</div>`
+            ? `${textoAcertos(reg)}${reg.noPrazo ? "" : " <span title='fora do prazo' style='color:var(--danger);'>⚠</span>"}<div style="font-size:11px; color:var(--text-muted);">${esc(quandoTexto(reg.enviadoEm))}</div>`
             : "—";
           linhas.push(`<tr>
             <td>${esc(mat.title)}</td>
@@ -1974,6 +2078,7 @@
 
     // --- Conferência das respostas de cada aluno (todo administrador vê os alunos liberados para ele) ---
     async function corretaDoItem(matId, tipo, it) {
+      if (ehDiscursiva(it)) return -1;
       for (let k = 0; k < it.o.length; k++) {
         if (await hashResposta(matId, tipo, it.id, k) === it.h) return k;
       }
@@ -1997,12 +2102,50 @@
       const etapas = etapasDoAluno(r);
       if (!etapas.length) { alert("Este aluno ainda não enviou nenhuma prova ou caderno."); return; }
       const sel = etapas.find(e => `${e.mat.id}|${e.tipo}` === chave) || etapas[0];
-      const rotulo = (e) => `${e.mat.title} — ${e.tipo === "prova" ? "Prova" : "Caderno"} (${e.reg.acertos}/${e.reg.total})`;
+      const rotulo = (e) => `${e.mat.title} — ${e.tipo === "prova" ? "Prova" : "Caderno"} (${textoAcertos(e.reg)})`;
       const opcoes = etapas.map(e => { const k = `${e.mat.id}|${e.tipo}`; return `<option value="${esc(k)}" ${e === sel ? "selected" : ""}>${esc(rotulo(e))}</option>`; }).join("");
       const itens = sel.reg.itens || [];
       let blocos = "";
+      const corrAtual = r.acesso?.correcoes?.[sel.mat.id]?.[sel.tipo] || {};
+      const podeCorrigir = ehSuperAdmin();
+      const OPC_CORR = [[1, "Certa (100%)"], [0.75, "75%"], [0.5, "Metade (50%)"], [0.25, "25%"], [0, "Errada (0%)"]];
+      const gab = podeCorrigir ? await lerGabarito(sel.mat.id) : null;
       for (let i = 0; i < itens.length; i++) {
         const it = itens[i];
+        if (ehDiscursiva(it)) {
+          const manual = corrAtual[it.id];
+          const temAuto = typeof it.a === "number";
+          const v = typeof manual === "number" ? manual : it.a;
+          const cor = typeof v !== "number" ? "#d89a00" : v >= 1 ? "#1a9d5a" : v <= 0 ? "var(--danger)" : "#d89a00";
+          const autoTxt = temAuto ? `automática: ${it.k} de ${it.kt} palavra(s)-chave → ${fmtNota(it.a * 100)}%` : "";
+          const campo = podeCorrigir
+            ? `<select class="corr-sel" data-qid="${esc(it.id)}" style="${ESTILO_CAMPO} padding:8px; max-width:300px;"><option value="">${temAuto ? `— Usar a correção automática (${fmtNota(it.a * 100)}%) —` : "— Aguardando correção —"}</option>${OPC_CORR.map(([val, txt]) => `<option value="${val}" ${manual === val ? "selected" : ""}>${txt}</option>`).join("")}</select>`
+            : `<strong>${typeof v === "number" ? fmtNota(v * 100) + "%" : "⏳ aguardando correção"}</strong>`;
+          // Para o administrador geral: resposta esperada e quais palavras-chave apareceram
+          const g = gab?.[sel.tipo]?.[it.id];
+          let gabHtml = "";
+          if (g && (g.modelo || g.chaves)) {
+            const palavras = normPalavras(it.m);
+            const temFrase = (f) => { const fw = f.split(" "); return palavras.some((_, i) => fw.every((x, j) => palavras[i + j] === x)); };
+            const grupos = String(g.chaves || "").split(/[,;\n]+/).map(x => x.trim()).filter(Boolean);
+            const chips = grupos.map(txt => {
+              const ok = txt.split("/").map(f => normPalavras(f).join(" ")).filter(Boolean).some(temFrase);
+              return `<span style="display:inline-block; margin:2px 4px 2px 0; padding:2px 8px; border-radius:12px; font-size:12px; border:1px solid ${ok ? "#1a9d5a" : "var(--danger)"}; color:${ok ? "#1a9d5a" : "var(--danger)"};">${ok ? "✓" : "✗"} ${esc(txt)}</span>`;
+            }).join("");
+            gabHtml = `<div style="font-size:12px; color:var(--text-muted); margin-bottom:8px;">
+              ${g.modelo ? `<div style="white-space:pre-wrap; margin-bottom:4px;"><strong>Resposta esperada:</strong> ${esc(g.modelo)}</div>` : ""}
+              ${chips ? `<div><strong>Palavras-chave:</strong> ${chips}</div>` : ""}
+            </div>`;
+          }
+          blocos += `
+          <div style="border:1px solid var(--border-color); border-left:4px solid ${cor}; border-radius:10px; padding:12px; margin-bottom:10px;">
+            <p style="margin:0 0 8px; font-weight:600; white-space:pre-wrap;">${i + 1}. ${esc(it.q)} <span style="font-size:11px; color:var(--text-muted); font-weight:400;">(discursiva)</span></p>
+            <div style="font-size:13px; white-space:pre-wrap; background:var(--bg-color); border:1px solid var(--border-color); border-radius:8px; padding:10px; margin-bottom:8px;">${esc(it.m || "")}</div>
+            ${gabHtml}
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13px;">Correção: ${campo}${autoTxt ? `<span style="font-size:12px; color:var(--text-muted);">(${autoTxt})</span>` : ""}</div>
+          </div>`;
+          continue;
+        }
         const c = await corretaDoItem(sel.mat.id, sel.tipo, it);
         const ok = it.m === c;
         blocos += `
@@ -2019,17 +2162,58 @@
       if (!blocos) blocos = `<p class="modal-subtitle">Esta etapa não tem o detalhe das questões guardado.</p>`;
       const maxE = maxEtapaOnline(sel.tipo, sel.reg.noPrazo);
       const pontos = r2(sel.reg.total ? sel.reg.acertos / sel.reg.total * maxE : 0);
+      const temDisc = itens.some(ehDiscursiva);
+      const chaveSel = `${sel.mat.id}|${sel.tipo}`;
       openModal(`
         <h2>Respostas — ${esc(r.nome)}</h2>
         <p class="modal-subtitle">${esc(r.email || "")}</p>
         <div class="form-group"><label>Prova / caderno enviado</label><select id="respSel" style="${ESTILO_CAMPO}" onchange="abrirRespostasAluno('${esc(uid)}', this.value)">${opcoes}</select></div>
-        <p class="modal-subtitle" style="color:var(--text-main);">${sel.reg.acertos} de ${sel.reg.total} acertos · ${fmtNota(pontos)} de ${fmtNota(maxE)} pontos · enviado em ${esc(quandoTexto(sel.reg.enviadoEm))} · ${sel.reg.noPrazo ? "dentro do prazo" : "<strong style='color:var(--danger);'>fora do prazo</strong>"}</p>
+        <p class="modal-subtitle" style="color:var(--text-main);">${sel.reg.pendentes ? `${esc(textoAcertos(sel.reg))} · pontos após a correção` : `${fmtNota(sel.reg.acertos)} de ${sel.reg.total} acertos · ${fmtNota(pontos)} de ${fmtNota(maxE)} pontos`} · enviado em ${esc(quandoTexto(sel.reg.enviadoEm))} · ${sel.reg.noPrazo ? "dentro do prazo" : "<strong style='color:var(--danger);'>fora do prazo</strong>"}</p>
         <div style="max-height:50vh; overflow:auto; padding-right:6px;">${blocos}</div>
         <div style="display:flex; gap:10px; margin-top:10px; flex-wrap:wrap;">
+          ${temDisc && podeCorrigir ? `<button class="btn btn-primary" type="button" onclick="salvarCorrecao('${esc(uid)}', '${esc(chaveSel)}')">💾 Salvar correção</button>` : ""}
           <button class="btn btn-secondary" type="button" onclick="exportarRespostasPdf('${esc(uid)}')">⬇ PDF das respostas</button>
           <button class="btn btn-secondary" type="button" onclick="showAdminProgress()">Voltar</button>
         </div>
       `, "wide");
+    };
+
+    // Salva a correção das questões discursivas em acessos/{uid}.correcoes (mesmo documento das notas).
+    window.salvarCorrecao = async (uid, chave) => {
+      if (!ehSuperAdmin()) return;
+      const r = adminRows.find(x => x.uid === uid);
+      if (!r) return;
+      const [matId, tipo] = chave.split("|");
+      const valores = {};
+      document.querySelectorAll(".corr-sel").forEach(el => {
+        valores[el.dataset.qid] = el.value === "" ? null : Number(el.value);
+      });
+      try {
+        await setDoc(doc(db, "acessos", uid), { ...(r.acesso ? {} : { email: r.email }), correcoes: { [matId]: { [tipo]: valores } } }, { merge: true });
+      } catch (err) {
+        console.error("Erro ao salvar a correção:", err);
+        alert("Não foi possível salvar a correção. Confira se as regras do Firestore permitem gravar o campo \"correcoes\" em acessos.");
+        return;
+      }
+      // Atualiza a linha na tela sem recarregar tudo
+      const corrigidas = Object.fromEntries(Object.entries(valores).filter(([, v]) => typeof v === "number"));
+      const correcoes = { ...(r.acesso?.correcoes || {}) };
+      correcoes[matId] = { ...(correcoes[matId] || {}), [tipo]: corrigidas };
+      r.acesso = { ...(r.acesso || { email: r.email }), correcoes };
+      aplicarCorrecoes(r.provas, correcoes);
+      const notasFinais = {};
+      todasMaterias().forEach(({ mat }) => {
+        const n = notaFinalMateria(mat.id, r.notas, r.provas);
+        if (typeof n === "number") notasFinais[mat.id] = n;
+      });
+      const vals = Object.values(notasFinais);
+      r.notasFinais = notasFinais;
+      r.qtdNotas = vals.length;
+      r.mediaNotas = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+      r.provasParciais = Object.values(r.provas).filter(e => (e?.prova ? 1 : 0) + (e?.caderno ? 1 : 0) === 1 || temPendente(e)).length;
+      await abrirRespostasAluno(uid, chave);
+      const pend = r.provas?.[matId]?.[tipo]?.pendentes;
+      alert(pend ? `Correção salva. Ainda falta(m) ${pend} questão(ões) discursiva(s).` : "Correção salva. A nota desta etapa já está atualizada para o aluno.");
     };
 
     window.exportarRespostasPdf = async (uid) => {
@@ -2052,11 +2236,17 @@
           const itens = e.reg.itens || [];
           for (let i = 0; i < itens.length; i++) {
             const it = itens[i];
+            if (ehDiscursiva(it)) {
+              const vm = r.acesso?.correcoes?.[e.mat.id]?.[e.tipo]?.[it.id];
+              const v = typeof vm === "number" ? vm : it.a;
+              corpo.push([String(i + 1), it.q, it.m || "", "(discursiva)", typeof v === "number" ? (v >= 1 ? "Certa" : v <= 0 ? "Errada" : fmtNota(v * 100) + "%") : "Pendente"]);
+              continue;
+            }
             const c = await corretaDoItem(e.mat.id, e.tipo, it);
             const alt = (k) => (k >= 0 && it.o[k] !== undefined) ? `${String.fromCharCode(65 + k)}) ${it.o[k]}` : "—";
             corpo.push([String(i + 1), it.q, alt(it.m), alt(c), it.m === c ? "Certa" : "Errada"]);
           }
-          const titulo = `${e.mat.title} — ${e.tipo === "prova" ? "Prova" : "Caderno"}  ·  ${e.reg.acertos}/${e.reg.total} acertos  ·  enviado em ${quandoTexto(e.reg.enviadoEm)}${e.reg.noPrazo ? "" : " (fora do prazo)"}`;
+          const titulo = `${e.mat.title} — ${e.tipo === "prova" ? "Prova" : "Caderno"}  ·  ${textoAcertos(e.reg)} acertos  ·  enviado em ${quandoTexto(e.reg.enviadoEm)}${e.reg.noPrazo ? "" : " (fora do prazo)"}`;
           doc.autoTable({
             startY: y,
             head: [[{ content: titulo, colSpan: 5, styles: { fillColor: PDF_AZUL, textColor: 255, halign: "left" } }], ["Nº", "Questão", "Resposta do aluno", "Resposta correta", "Resultado"]],
@@ -2070,7 +2260,7 @@
             didParseCell: (d) => {
               if (d.section !== "body" || d.column.index !== 4) return;
               d.cell.styles.fontStyle = "bold";
-              d.cell.styles.textColor = d.cell.raw === "Certa" ? [0, 120, 60] : [190, 30, 30];
+              d.cell.styles.textColor = d.cell.raw === "Certa" ? [0, 120, 60] : d.cell.raw === "Errada" ? [190, 30, 30] : [180, 120, 0];
             }
           });
           y = doc.lastAutoTable.finalY + 8;
@@ -2093,6 +2283,7 @@
       const carregar = async (tipo, lista) => {
         const out = [];
         for (const q of (lista || [])) {
+          if (ehDiscursiva(q)) { out.push({ id: q.id, t: "d", q: q.q, o: Array(NUM_OPCOES).fill(""), c: -1, kh: q.kh, km: q.km, kn: q.kn, modelo: "", chaves: "", min: "" }); continue; }
           let c = -1;
           for (let k = 0; k < q.o.length; k++) {
             if (await hashResposta(matId, tipo, q.id, k) === q.h) { c = k; break; }
@@ -2101,7 +2292,11 @@
         }
         return out;
       };
-      edQuest = { matId, tipo: "prova", listas: { prova: await carregar("prova", mat.provaQuestoes), caderno: await carregar("caderno", mat.cadernoQuestoes) } };
+      const gab = await lerGabarito(matId, true);
+      const gabOk = gab !== null;
+      const comGab = (tipo, lista) => { lista.forEach(q => { const g = gab?.[tipo]?.[q.id]; if (ehDiscursiva(q) && g) Object.assign(q, { modelo: g.modelo || "", chaves: g.chaves || "", min: g.min ? String(g.min) : "" }); }); return lista; };
+      edQuest = { matId, tipo: "prova", gabOk, listas: { prova: comGab("prova", await carregar("prova", mat.provaQuestoes)), caderno: comGab("caderno", await carregar("caderno", mat.cadernoQuestoes)) } };
+      if (!gabOk) edQuest.aviso = "⚠ Não consegui ler as respostas esperadas guardadas (coleção 'gabaritos' nas regras do Firestore). As palavras-chave já salvas continuam valendo; deixe o campo em branco para mantê-las.";
       renderEditorQuestoes(true, false);
     };
 
@@ -2113,11 +2308,24 @@
         <div style="border:1px solid var(--border-color); border-radius:10px; padding:12px; margin-bottom:12px;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
             <strong>Questão ${i + 1}</strong>
-            <button type="button" class="btn btn-danger" style="padding:3px 8px; font-size:11px;" onclick="edQuestDel(${i})">🗑 Remover</button>
+            <span style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <button type="button" class="btn ${ehDiscursiva(q) ? "btn-secondary" : "btn-primary"}" style="padding:3px 8px; font-size:11px;" onclick="edQuestTipo(${i}, 'o')">Objetiva</button>
+              <button type="button" class="btn ${ehDiscursiva(q) ? "btn-primary" : "btn-secondary"}" style="padding:3px 8px; font-size:11px;" onclick="edQuestTipo(${i}, 'd')">Discursiva</button>
+              <button type="button" class="btn btn-danger" style="padding:3px 8px; font-size:11px;" onclick="edQuestDel(${i})">🗑 Remover</button>
+            </span>
           </div>
-          <textarea rows="2" style="${ESTILO_CAMPO} resize:vertical;" placeholder="Enunciado da questão" oninput="edQuestTexto(${i}, 'q', this.value)">${esc(q.q)}</textarea>
-          ${q.c < 0 ? `<p id="edaviso_${i}" style="color:var(--danger); font-size:12px; margin:6px 0 0;">⚠ Marque a alternativa correta.</p>` : ""}
-          ${q.o.map((txt, k) => `<div style="display:flex; align-items:center; gap:8px; margin-top:6px;">
+          <textarea rows="${ehDiscursiva(q) ? 3 : 2}" style="${ESTILO_CAMPO} resize:vertical;" placeholder="Enunciado da questão" oninput="edQuestTexto(${i}, 'q', this.value)">${esc(q.q)}</textarea>
+          ${ehDiscursiva(q) ? `
+            <textarea rows="2" style="${ESTILO_CAMPO} resize:vertical; margin-top:8px;" placeholder="Resposta esperada (oculta: só a coordenação vê)" oninput="edQuestTexto(${i}, 'modelo', this.value)">${esc(q.modelo || "")}</textarea>
+            <input type="text" value="${esc(q.chaves || "")}" style="${ESTILO_CAMPO} padding:8px; margin-top:6px;" placeholder="Palavras-chave para a correção automática. Ex.: Saul / Saulo, primeiro rei, tribo de Benjamim" oninput="edQuestTexto(${i}, 'chaves', this.value)">
+            <div style="display:flex; align-items:center; gap:8px; margin-top:6px; font-size:12px; flex-wrap:wrap;">
+              <span>Nota cheia com</span>
+              <input type="number" min="1" value="${esc(q.min || "")}" style="${ESTILO_CAMPO} width:80px; padding:6px;" placeholder="todas" oninput="edQuestTexto(${i}, 'min', this.value)">
+              <span>palavra(s)-chave (em branco = todas). Menos que isso dá nota proporcional.</span>
+            </div>
+            <p class="modal-subtitle" style="margin:6px 0 0;">✍ Separe as palavras-chave por vírgula; use / para sinônimos. Acentos, maiúsculas e plural simples não importam. ${!q.chaves && q.kh?.length && !edQuest.gabOk ? "<strong>Esta questão já tem palavras-chave salvas (ocultas); deixe em branco para mantê-las.</strong> " : ""}Sem palavras-chave, você corrige em Progresso dos alunos → 🔍 Respostas.</p>` : ""}
+          ${!ehDiscursiva(q) && q.c < 0 ? `<p id="edaviso_${i}" style="color:var(--danger); font-size:12px; margin:6px 0 0;">⚠ Marque a alternativa correta.</p>` : ""}
+          ${ehDiscursiva(q) ? "" : q.o.map((txt, k) => `<div style="display:flex; align-items:center; gap:8px; margin-top:6px;">
             <input type="radio" name="edc_${i}" ${q.c === k ? "checked" : ""} onchange="edQuestCorreta(${i}, ${k})" title="Marcar como resposta correta">
             <span style="width:18px; font-weight:600;">${String.fromCharCode(65 + k)}</span>
             <input type="text" value="${esc(txt)}" placeholder="Alternativa ${String.fromCharCode(65 + k)}${k >= 2 ? " (opcional)" : ""}" style="${ESTILO_CAMPO} padding:8px;" oninput="edQuestTexto(${i}, ${k}, this.value)">
@@ -2130,7 +2338,7 @@ A) Davi
 B) Saul
 C) Salomão
 Resposta: B</pre>
-        <p class="modal-subtitle" style="margin:0 0 8px;">Se o gabarito estiver numa lista no final (ex.: "Gabarito: 1-B 2-C 3-A"), também é reconhecido. Sem gabarito, você marca a correta depois, em cada questão.</p>
+        <p class="modal-subtitle" style="margin:0 0 8px;">Se o gabarito estiver numa lista no final (ex.: "Gabarito: 1-B 2-C 3-A"), também é reconhecido. Sem gabarito, você marca a correta depois, em cada questão. Questão numerada <strong>sem alternativas</strong> entra como <strong>discursiva</strong>; nela, use as linhas <em>Resposta esperada: ...</em> e <em>Palavras-chave: Saul / Saulo, primeiro rei</em> para a correção automática.</p>
         <textarea id="edColarTexto" rows="12" style="${ESTILO_CAMPO} resize:vertical;" placeholder="Cole aqui as questões..."></textarea>
         <label style="display:flex; align-items:center; gap:8px; font-size:12px; margin-top:8px; cursor:pointer;"><input type="checkbox" id="edColarSubstituir"> Substituir as questões atuais desta aba (senão, as novas entram no final)</label>
         <div style="display:flex; gap:10px; margin-top:10px;">
@@ -2139,7 +2347,7 @@ Resposta: B</pre>
         </div>`;
       const html = `
         <h2>Questões — ${esc(mat.title)}</h2>
-        <p class="modal-subtitle">Múltipla escolha com correção automática. A prova online só aparece para os alunos quando a prova e o caderno tiverem ao menos 1 questão. Marque o botão ao lado da alternativa correta.</p>
+        <p class="modal-subtitle">Questões <strong>objetivas</strong> (múltipla escolha, correção automática: marque o botão ao lado da alternativa correta) e <strong>discursivas</strong> (o aluno escreve; com palavras-chave a plataforma corrige sozinha, sem elas você corrige). Prova e caderno podem misturar os dois tipos. A prova online só aparece para os alunos quando a prova e o caderno tiverem ao menos 1 questão.</p>
         <div style="display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
           <button type="button" class="btn ${tipo === "prova" ? "btn-primary" : "btn-secondary"}" onclick="edQuestTab('prova')">Prova — 7,0 (${edQuest.listas.prova.length})</button>
           <button type="button" class="btn ${tipo === "caderno" ? "btn-primary" : "btn-secondary"}" onclick="edQuestTab('caderno')">Caderno — 1,5 (${edQuest.listas.caderno.length})</button>
@@ -2149,7 +2357,8 @@ Resposta: B</pre>
         <div id="edQuestLista" style="max-height:50vh; overflow:auto; padding-right:6px;">${cartoes || `<p class="modal-subtitle">Nenhuma questão ainda.</p>`}</div>
         <div style="display:flex; gap:10px; margin-top:12px; flex-wrap:wrap;">
           <button type="button" class="btn btn-secondary" onclick="edQuestColarAbrir()">📋 Colar questões</button>
-          <button type="button" class="btn btn-secondary" onclick="edQuestAdd()">+ Adicionar questão</button>
+          <button type="button" class="btn btn-secondary" onclick="edQuestAdd()">+ Questão objetiva</button>
+          <button type="button" class="btn btn-secondary" onclick="edQuestAdd('d')">+ Questão discursiva</button>
           <button type="button" class="btn btn-primary" style="flex:1;" onclick="salvarQuestoes()">Salvar questões</button>
           <button type="button" class="btn btn-secondary" onclick="closeModal()">Fechar</button>
         </div>`}`;
@@ -2158,9 +2367,15 @@ Resposta: B</pre>
     }
 
     window.edQuestTab = (tipo) => { edQuest.tipo = tipo; edQuest.colar = false; renderEditorQuestoes(false, false); };
-    window.edQuestAdd = () => {
-      edQuest.listas[edQuest.tipo].push({ id: "q" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), q: "", o: Array(NUM_OPCOES).fill(""), c: -1 });
+    window.edQuestAdd = (t) => {
+      edQuest.listas[edQuest.tipo].push({ id: "q" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), ...(t === "d" ? { t: "d" } : {}), q: "", o: Array(NUM_OPCOES).fill(""), c: -1 });
       renderEditorQuestoes(false, true);
+    };
+    window.edQuestTipo = (i, t) => {
+      const q = edQuest.listas[edQuest.tipo][i];
+      if (!q) return;
+      if (t === "d") q.t = "d"; else delete q.t;
+      renderEditorQuestoes(false, false);
     };
     window.edQuestDel = (i) => {
       if (!confirm("Remover esta questão?")) return;
@@ -2170,7 +2385,7 @@ Resposta: B</pre>
     window.edQuestTexto = (i, campo, valor) => {
       const q = edQuest.listas[edQuest.tipo][i];
       if (!q) return;
-      if (campo === "q") q.q = valor; else q.o[campo] = valor;
+      if (["q", "modelo", "chaves", "min"].includes(campo)) q[campo] = valor; else q.o[campo] = valor;
     };
     window.edQuestCorreta = (i, k) => {
       const q = edQuest.listas[edQuest.tipo][i];
@@ -2198,6 +2413,10 @@ Resposta: B</pre>
         const linha = bruta.trim();
         if (!linha) continue;
         if (modoGabarito) { lerPares(linha); continue; }
+        const mk = atual && linha.match(/^\s*palavras?[\s-]*chaves?\s*[:\-–=]\s*(.+)$/i);
+        if (mk) { atual.chaves = mk[1].trim(); ultimo = null; continue; }
+        const mm = atual && linha.match(/^\s*resposta\s+esperada\s*[:\-–=]\s*(.+)$/i);
+        if (mm) { atual.modelo = mm[1].trim(); ultimo = "modelo"; continue; }
         let m = linha.match(reResposta);
         if (m && atual) { atual.c = m[1].toUpperCase().charCodeAt(0) - 65; ultimo = null; continue; }
         if (/^gabarito\b/i.test(linha)) { fechar(); modoGabarito = true; lerPares(linha); continue; }
@@ -2215,6 +2434,7 @@ Resposta: B</pre>
         }
         if (atual) {
           if (ultimo === "q") atual.q += (atual.q ? " " : "") + linha;
+          else if (ultimo === "modelo") atual.modelo += " " + linha;
           else if (typeof ultimo === "number") atual.o[ultimo] += (atual.o[ultimo] ? " " : "") + linha;
         }
       }
@@ -2225,7 +2445,9 @@ Resposta: B</pre>
       });
       const questoes = lista.map(q => ({
         id: "q" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-        q: q.q.trim(), o: q.o.map(x => x.trim()), c: q.c
+        ...(q.o.every(x => !x.trim()) ? { t: "d" } : {}),
+        q: q.q.trim(), o: q.o.map(x => x.trim()), c: q.c,
+        modelo: q.modelo || "", chaves: q.chaves || "", min: ""
       }));
       return { questoes, extras };
     }
@@ -2237,9 +2459,10 @@ Resposta: B</pre>
       if (!questoes.length) { alert("Não encontrei questões. Confira o formato do exemplo: enunciado numerado (1), 2)...) e alternativas começando com A), B), C)..."); return; }
       const tipo = edQuest.tipo;
       edQuest.listas[tipo] = $("edColarSubstituir").checked ? questoes : [...edQuest.listas[tipo], ...questoes];
-      const sem = questoes.filter(q => q.c < 0).length;
-      const incompletas = questoes.filter(q => q.o.filter(Boolean).length < 2 || !q.q).length;
-      edQuest.aviso = `${questoes.length} questão(ões) convertida(s). ` +
+      const disc = questoes.filter(ehDiscursiva).length;
+      const sem = questoes.filter(q => !ehDiscursiva(q) && q.c < 0).length;
+      const incompletas = questoes.filter(q => !q.q || (!ehDiscursiva(q) && q.o.filter(Boolean).length < 2)).length;
+      edQuest.aviso = `${questoes.length} questão(ões) convertida(s)${disc ? ` (${disc} discursiva(s))` : ""}. ` +
         (sem ? `${sem} sem gabarito: marque a alternativa correta em cada uma. ` : "Todas com gabarito. ") +
         (incompletas ? `${incompletas} com enunciado ou alternativas incompletas: confira. ` : "") +
         (extras ? `${extras} alternativa(s) além da E foram ignoradas. ` : "") +
@@ -2252,6 +2475,8 @@ Resposta: B</pre>
       const mat = findMateria(edQuest.matId);
       if (!mat) return;
       const saida = {};
+      const gabSaida = { prova: {}, caderno: {} };
+      let gabTemConteudo = false;
       for (const tipo of ["prova", "caderno"]) {
         const lista = [];
         const origem = edQuest.listas[tipo];
@@ -2259,6 +2484,26 @@ Resposta: B</pre>
           const q = origem[i];
           const rotulo = `${tipo === "prova" ? "Prova" : "Caderno"}, questão ${i + 1}`;
           const enun = q.q.trim();
+          if (ehDiscursiva(q)) {
+            if (!enun) { alert(`${rotulo}: escreva o enunciado.`); return; }
+            const grupos = parseChaves(q.chaves);
+            const minTxt = String(q.min || "").trim();
+            const min = minTxt ? Number(minTxt) : 0;
+            if (minTxt && (!Number.isInteger(min) || min < 1)) { alert(`${rotulo}: o mínimo de palavras-chave deve ser um número inteiro a partir de 1.`); return; }
+            if (min > grupos.length && grupos.length) { alert(`${rotulo}: o mínimo (${min}) é maior que a quantidade de palavras-chave (${grupos.length}).`); return; }
+            const item = { id: q.id, t: "d", q: enun };
+            if (grupos.length) {
+              item.kh = await Promise.all(grupos.map(async g => ({ h: await Promise.all(g.map(f => hashChave(edQuest.matId, tipo, q.id, f))) })));
+              item.kn = Math.max(...grupos.flat().map(f => f.split(" ").length));
+              if (min) item.km = min;
+            } else if (!edQuest.gabOk && q.kh?.length) {
+              Object.assign(item, { kh: q.kh, kn: q.kn }, q.km ? { km: q.km } : {}); // mantém as chaves ocultas já salvas
+            }
+            lista.push(item);
+            const modelo = String(q.modelo || "").trim(), chaves = String(q.chaves || "").trim();
+            if (modelo || chaves) { gabSaida[tipo][q.id] = { modelo, chaves, ...(min ? { min } : {}) }; gabTemConteudo = true; }
+            continue;
+          }
           const opcoes = q.o.map((t, k) => ({ t: t.trim(), k })).filter(x => x.t);
           if (!enun) { alert(`${rotulo}: escreva o enunciado.`); return; }
           if (opcoes.length < 2) { alert(`${rotulo}: informe ao menos 2 alternativas.`); return; }
@@ -2271,6 +2516,16 @@ Resposta: B</pre>
       mat.provaQuestoes = saida.prova;
       mat.cadernoQuestoes = saida.caderno;
       await saveCourseData();
+      // Respostas esperadas e palavras-chave legíveis: documento separado, só para o administrador geral.
+      if (edQuest.gabOk || gabTemConteudo) {
+        try {
+          await setDoc(doc(db, "gabaritos", edQuest.matId), gabSaida, { merge: !edQuest.gabOk });
+          gabCache[edQuest.matId] = gabSaida;
+        } catch (err) {
+          console.error("Erro ao salvar o gabarito:", err);
+          alert("As questões foram salvas e a correção automática já funciona, mas as respostas esperadas não puderam ser guardadas para edição futura. Adicione a coleção 'gabaritos' às regras do Firestore.");
+        }
+      }
       closeModal();
     };
 
@@ -2320,6 +2575,10 @@ Resposta: B</pre>
         ${(m.materias || []).map(mat => {
           const n = r.notas?.[mat.id]?.nota;
           const on = calcNotaOnline(r.provas?.[mat.id]);
+          if (!on && temPendente(r.provas?.[mat.id])) return `<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:6px;">
+            <span style="font-size:13px;">${esc(mat.title)}</span>
+            <span style="font-size:12px; color:var(--text-muted);">⏳ prova online aguardando correção</span>
+          </div>`;
           if (on) return `<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:6px;">
             <span style="font-size:13px;">${esc(mat.title)}</span>
             <span style="font-size:12px; color:var(--text-muted);"><strong style="color:var(--text-main);">${fmtNota(on.nota)}</strong> (prova online)</span>
@@ -2405,10 +2664,10 @@ Resposta: B</pre>
           const n = r.notasFinais?.[mat.id];
           if (on) {
             const p = est.prova, c = est.caderno;
-            detNotas += `${esc(mat.title)}: <strong>${fmtNota(on.nota)}</strong> — prova ${p.acertos}/${p.total}${p.noPrazo ? "" : " (fora do prazo)"}, caderno ${c.acertos}/${c.total}${c.noPrazo ? "" : " (fora do prazo)"}<br>`;
+            detNotas += `${esc(mat.title)}: <strong>${fmtNota(on.nota)}</strong> — prova ${textoAcertos(p)}${p.noPrazo ? "" : " (fora do prazo)"}, caderno ${textoAcertos(c)}${c.noPrazo ? "" : " (fora do prazo)"}<br>`;
           } else if (est && (est.prova || est.caderno)) {
             const p = est.prova, c = est.caderno;
-            detNotas += `${esc(mat.title)}: ${p ? `prova ${p.acertos}/${p.total}` : "prova pendente"}, ${c ? `caderno ${c.acertos}/${c.total}` : "caderno pendente"}<br>`;
+            detNotas += `${esc(mat.title)}: ${p ? `prova ${textoAcertos(p)}` : "prova pendente"}, ${c ? `caderno ${textoAcertos(c)}` : "caderno pendente"}<br>`;
           } else if (typeof n === "number") {
             detNotas += `${esc(mat.title)}: <strong>${fmtNota(n)}</strong><br>`;
           }
@@ -2503,6 +2762,7 @@ Resposta: B</pre>
       try {
         const snap = await getDoc(doc(db, "acessos", auth.currentUser.uid));
         if (snap.exists()) notasAluno = snap.data().notas || {};
+        aplicarCorrecoes(provasEstado, snap.exists() ? snap.data().correcoes : null);
         if (snap.exists() && snap.data().modo && snap.data().modo !== "padrao") acessoAluno = snap.data();
       } catch (err) {
         console.error("Erro ao carregar o acesso do aluno:", err);
