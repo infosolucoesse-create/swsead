@@ -304,11 +304,15 @@
             title: "Pneumatologia",
             lessons: [
               { id: "m1_pneumat_intro", name: "Introdução", playlist: null },
-              { id: "m1_pneumat_cap1", name: "Capítulo 1: O Espírito Santo", playlist: null },
-              { id: "m1_pneumat_cap2", name: "Capítulo 2: A obra do Espírito Santo no AT e NT", playlist: null },
-              { id: "m1_pneumat_cap3", name: "Capítulo 3: A blasfêmia contra o Espírito Santo", playlist: null },
-              { id: "m1_pneumat_cap4", name: "Capítulo 4: O Batismo no Espírito Santo", playlist: null },
-              { id: "m1_pneumat_cap5", name: "Capítulo 5: Os dons e o fruto do Espírito Santo", playlist: null },
+              { id: "m1_pneumat_personalidade", name: "Capítulo 1: A Personalidade do Espírito Santo", playlist: null },
+              { id: "m1_pneumat_divindade", name: "Capítulo 2: A Divindade do Espírito Santo", playlist: null },
+              { id: "m1_pneumat_nomes", name: "Capítulo 3: Nomes atribuídos ao Espírito Santo", playlist: null },
+              { id: "m1_pneumat_simbolos", name: "Capítulo 4: Os Símbolos do Espírito Santo", playlist: null },
+              { id: "m1_pneumat_blasfemia", name: "Capítulo 5: A Blasfêmia contra o Espírito Santo", playlist: null },
+              { id: "m1_pneumat_obra", name: "Capítulo 6: A obra do Espírito Santo", playlist: null },
+              { id: "m1_pneumat_batismo", name: "Capítulo 7: O Batismo com o Espírito Santo", playlist: null },
+              { id: "m1_pneumat_dons", name: "Capítulo 8: Dons Espirituais", playlist: null },
+              { id: "m1_pneumat_fruto", name: "Capítulo 9: O Fruto do Espírito", playlist: null },
               { id: "m1_pneumat_conc", name: "Conclusão", playlist: null }
             ]
           },
@@ -673,7 +677,7 @@
     const MODULOS_SOBRESCRITOS = [2, 3, 4, 5, 6];
 
     // Aulas provisórias antigas (uma só por matéria): são removidas; se tinham link, ele passa para o Capítulo 1 correspondente
-    const AULA_PROVISORIA_PARA = { m1_cristo_1: "m1_cristo_cap1", m1_pneumat_1: "m1_pneumat_cap1", m1_etica_1: "m1_etica_cap1" };
+    const AULA_PROVISORIA_PARA = { m1_cristo_1: "m1_cristo_cap1", m1_pneumat_1: "m1_pneumat_personalidade", m1_pneumat_cap1: "m1_pneumat_personalidade", m1_pneumat_cap2: "m1_pneumat_obra", m1_pneumat_cap3: "m1_pneumat_blasfemia", m1_pneumat_cap4: "m1_pneumat_batismo", m1_pneumat_cap5: "m1_pneumat_dons", m1_etica_1: "m1_etica_cap1" };
 
     // Completa o curso salvo na nuvem com módulos, matérias e aulas novas do código,
     // sem apagar nenhum link nem prova já cadastrados.
